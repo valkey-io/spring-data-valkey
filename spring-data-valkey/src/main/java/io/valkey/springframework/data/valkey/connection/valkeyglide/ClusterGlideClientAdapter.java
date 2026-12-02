@@ -499,7 +499,7 @@ class ClusterGlideClientAdapter implements UnifiedGlideClient {
 		if (currentBatch == null) {
 			throw new IllegalStateException("No batch in progress");
 		}
-		return currentBatch.getProtobufBatch().getCommandsCount();
+		return currentBatch.getCommands().size();
 	}
 
 	@Override
