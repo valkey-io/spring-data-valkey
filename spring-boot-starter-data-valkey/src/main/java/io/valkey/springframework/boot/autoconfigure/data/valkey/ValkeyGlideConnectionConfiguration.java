@@ -40,6 +40,7 @@ import io.valkey.springframework.data.valkey.connection.valkeyglide.ValkeyGlideC
  * Valkey GLIDE connection configuration.
  *
  * @author Jeremy Parr-Pearson
+ * @author Alexey Temnikov
  */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnClass({ ValkeyGlideConnectionFactory.class, glide.api.GlideClient.class })
@@ -87,8 +88,11 @@ class ValkeyGlideConnectionConfiguration extends ValkeyConnectionConfiguration {
 			}
 			case SENTINEL ->
 				throw new IllegalStateException("Valkey GLIDE does not support Sentinel. Use Lettuce or Jedis.");
-			case MASTER_REPLICA -> throw new IllegalStateException(
-					"Valkey GLIDE does not support Master/Replica topology configuration. Use Lettuce.");
+			case MASTER_REPLICA -> {
+				ValkeyStaticMasterReplicaConfiguration masterReplicaConfiguration = getMasterReplicaConfiguration();
+				Assert.state(masterReplicaConfiguration != null, "'masterReplicaConfig' must not be null");
+				yield new ValkeyGlideConnectionFactory(masterReplicaConfiguration, clientConfiguration);
+			}
 		};
 
 		// Disable early startup for Spring Boot to avoid connection attempts during bean

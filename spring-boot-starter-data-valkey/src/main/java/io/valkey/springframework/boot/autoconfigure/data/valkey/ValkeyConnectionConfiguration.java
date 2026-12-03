@@ -49,6 +49,7 @@ import org.springframework.util.ClassUtils;
  * @author Andy Wilkinson
  * @author Phillip Webb
  * @author Yanming Zhou
+ * @author Alexey Temnikov
  */
 abstract class ValkeyConnectionConfiguration {
 
@@ -163,6 +164,7 @@ abstract class ValkeyConnectionConfiguration {
 			if (password != null) {
 				config.setPassword(ValkeyPassword.of(password));
 			}
+			config.setDatabase(this.connectionDetails.getMasterReplica().getDatabase());
 			return config;
 		}
 		return null;

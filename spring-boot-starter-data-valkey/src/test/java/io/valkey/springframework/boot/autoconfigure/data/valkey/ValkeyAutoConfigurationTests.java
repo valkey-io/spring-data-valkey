@@ -41,6 +41,7 @@ import io.valkey.springframework.data.valkey.connection.ValkeyConnectionFactory;
 import io.valkey.springframework.data.valkey.connection.ValkeyNode;
 import io.valkey.springframework.data.valkey.connection.ValkeyPassword;
 import io.valkey.springframework.data.valkey.connection.ValkeyStandaloneConfiguration;
+import io.valkey.springframework.data.valkey.connection.ValkeyStaticMasterReplicaConfiguration;
 import io.valkey.springframework.data.valkey.connection.jedis.JedisConnectionFactory;
 import io.valkey.springframework.data.valkey.connection.lettuce.LettuceConnectionFactory;
 import io.valkey.springframework.data.valkey.connection.valkeyglide.ValkeyGlideClientConfiguration;
@@ -66,6 +67,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * @author Moritz Halbritter
  * @author Andy Wilkinson
  * @author Phillip Webb
+ * @author Alexey Temnikov
  */
 class ValkeyAutoConfigurationTests {
 
@@ -502,10 +504,94 @@ class ValkeyAutoConfigurationTests {
 		});
 	}
 
-	// TODO: Add master-replica tests when ValkeyGlideConnectionFactory supports master-replica configuration
-	// TODO: Add testValkeyConfigurationWithMasterReplica
-	// TODO: Add testValkeyConfigurationWithMasterReplicaAndNoNode
-	// TODO: Add usesMasterReplicaFromCustomConnectionDetails
+	@Test
+	void testValkeyConfigurationWithMasterReplicaAndNoNode() {
+		this.contextRunner.withPropertyValues("spring.data.valkey.masterreplica.nodes=")
+			.run((context) -> assertThat(context).hasFailed()
+				.getFailure()
+				.rootCause()
+				.hasMessage("At least one node is required for master-replica configuration"));
+	}
+
+	@Test
+	void testValkeyConfigurationWithMasterReplica() {
+		this.contextRunner
+			.withPropertyValues("spring.data.valkey.masterreplica.nodes=127.0.0.1:28319,127.0.0.1:28320,[::1]:28321")
+			.run((context) -> {
+				ValkeyGlideConnectionFactory connectionFactory = context.getBean(ValkeyGlideConnectionFactory.class);
+				assertThat(connectionFactory.getStandaloneConfiguration()).isNull();
+				assertThat(connectionFactory.getClusterConfiguration()).isNull();
+				assertThat(connectionFactory.getDatabase()).isZero();
+				assertThat(connectionFactory).extracting("configuration")
+					.isInstanceOfSatisfying(ValkeyStaticMasterReplicaConfiguration.class,
+							(masterReplicaConfiguration) -> assertThat(masterReplicaConfiguration.getNodes()
+								.stream()
+								.map((config) -> new ValkeyNode(config.getHostName(), config.getPort())))
+								.containsExactly(new ValkeyNode("127.0.0.1", 28319), new ValkeyNode("127.0.0.1", 28320),
+										new ValkeyNode("[::1]", 28321)));
+			});
+	}
+
+	@Test
+	void testValkeyConfigurationWithMasterReplicaAndDatabase() {
+		this.contextRunner
+			.withPropertyValues("spring.data.valkey.database=3",
+					"spring.data.valkey.masterreplica.nodes=127.0.0.1:28319,127.0.0.1:28320")
+			.run((context) -> {
+				ValkeyGlideConnectionFactory connectionFactory = context.getBean(ValkeyGlideConnectionFactory.class);
+				assertThat(connectionFactory.getDatabase()).isEqualTo(3);
+				assertThat(connectionFactory).extracting("configuration")
+					.isInstanceOfSatisfying(ValkeyStaticMasterReplicaConfiguration.class,
+							(masterReplicaConfiguration) -> assertThat(masterReplicaConfiguration.getDatabase())
+								.isEqualTo(3));
+			});
+	}
+
+	@Test
+	void testValkeyConfigurationWithMasterReplicaBeanKeepsItsDatabase() {
+		this.contextRunner.withUserConfiguration(ValkeyStaticMasterReplicaConfig.class)
+			.withPropertyValues("spring.data.valkey.database=3")
+			.run((context) -> {
+				ValkeyGlideConnectionFactory connectionFactory = context.getBean(ValkeyGlideConnectionFactory.class);
+				assertThat(connectionFactory.getDatabase()).isEqualTo(5);
+				assertThat(connectionFactory).extracting("configuration")
+					.isSameAs(context.getBean(ValkeyStaticMasterReplicaConfiguration.class));
+			});
+	}
+
+	@Test
+	void testValkeyConfigurationWithMasterReplicaAndAuthentication() {
+		this.contextRunner
+			.withPropertyValues("spring.data.valkey.username=user", "spring.data.valkey.password=password",
+					"spring.data.valkey.masterreplica.nodes=127.0.0.1:28319,127.0.0.1:28320")
+			.run((context) -> {
+				ValkeyGlideConnectionFactory connectionFactory = context.getBean(ValkeyGlideConnectionFactory.class);
+				assertThat(getUserName(connectionFactory)).isEqualTo("user");
+				assertThat(connectionFactory.getPassword()).isEqualTo("password");
+				assertThat(connectionFactory).extracting("configuration")
+					.isInstanceOf(ValkeyStaticMasterReplicaConfiguration.class);
+			});
+	}
+
+	@Test
+	void usesMasterReplicaFromCustomConnectionDetails() {
+		this.contextRunner.withUserConfiguration(ConnectionDetailsMasterReplicaConfiguration.class).run((context) -> {
+			assertThat(context).hasSingleBean(ValkeyConnectionDetails.class)
+				.doesNotHaveBean(PropertiesValkeyConnectionDetails.class);
+			ValkeyGlideConnectionFactory cf = context.getBean(ValkeyGlideConnectionFactory.class);
+			assertThat(cf.isUseSsl()).isFalse();
+			assertThat(cf).extracting("configuration")
+				.isInstanceOfSatisfying(ValkeyStaticMasterReplicaConfiguration.class, (masterReplicaConfiguration) -> {
+					assertThat(masterReplicaConfiguration.getUsername()).isEqualTo("user-1");
+					assertThat(masterReplicaConfiguration.getPassword().get()).isEqualTo("password-1".toCharArray());
+					assertThat(masterReplicaConfiguration.getDatabase()).isEqualTo(2);
+					assertThat(masterReplicaConfiguration.getNodes())
+						.map((nodeConfiguration) -> new ValkeyNode(nodeConfiguration.getHostName(),
+								nodeConfiguration.getPort()))
+						.containsExactly(new ValkeyNode("node-1", 12345), new ValkeyNode("node-2", 23456));
+				});
+		});
+	}
 
 	private ContextConsumer<AssertableApplicationContext> assertClientOptions(
 			Consumer<ValkeyGlideClientConfiguration> configConsumer) {
@@ -566,6 +652,57 @@ class ValkeyAutoConfigurationTests {
 						@Override
 						public int getPort() {
 							return 16379;
+						}
+
+					};
+				}
+
+			};
+		}
+
+	}
+
+	@Configuration(proxyBeanMethods = false)
+	static class ValkeyStaticMasterReplicaConfig {
+
+		@Bean
+		ValkeyStaticMasterReplicaConfiguration masterReplicaConfiguration() {
+			ValkeyStaticMasterReplicaConfiguration config = new ValkeyStaticMasterReplicaConfiguration("foo", 6379);
+			config.setDatabase(5);
+			return config;
+		}
+
+	}
+
+	@Configuration(proxyBeanMethods = false)
+	static class ConnectionDetailsMasterReplicaConfiguration {
+
+		@Bean
+		ValkeyConnectionDetails valkeyConnectionDetails() {
+			return new ValkeyConnectionDetails() {
+
+				@Override
+				public String getUsername() {
+					return "user-1";
+				}
+
+				@Override
+				public String getPassword() {
+					return "password-1";
+				}
+
+				@Override
+				public MasterReplica getMasterReplica() {
+					return new MasterReplica() {
+
+						@Override
+						public int getDatabase() {
+							return 2;
+						}
+
+						@Override
+						public List<Node> getNodes() {
+							return List.of(new Node("node-1", 12345), new Node("node-2", 23456));
 						}
 
 					};

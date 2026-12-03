@@ -35,6 +35,7 @@ import io.valkey.springframework.data.valkey.connection.ValkeyConfiguration;
 import io.valkey.springframework.data.valkey.connection.ValkeyPassword;
 import io.valkey.springframework.data.valkey.connection.ValkeySentinelConfiguration;
 import io.valkey.springframework.data.valkey.connection.ValkeyStandaloneConfiguration;
+import io.valkey.springframework.data.valkey.connection.ValkeyStaticMasterReplicaConfiguration;
 import io.valkey.springframework.data.valkey.connection.valkeyglide.ValkeyGlideClientConfiguration.OpenTelemetryForGlide;
 import io.valkey.springframework.data.valkey.connection.ValkeySentinelConnection;
 import org.jspecify.annotations.Nullable;
@@ -64,14 +65,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * application shutdown.
  *
  * <p>
- * The Valkey Glide connection factory can be used both with a standalone Valkey server
- * and with a Valkey cluster. For standalone mode, use the
- * {@link #ValkeyGlideConnectionFactory()} constructor or
- * {@link #ValkeyGlideConnectionFactory(ValkeyGlideClientConfiguration)} constructor. For
- * cluster mode, ensure the {@link ValkeyGlideClientConfiguration} is configured for
- * cluster mode.
+ * The Valkey Glide connection factory can be used with a standalone Valkey server, with a
+ * static master/replica setup ({@link ValkeyStaticMasterReplicaConfiguration}) and with a
+ * Valkey cluster. For standalone mode, use the {@link #ValkeyGlideConnectionFactory()}
+ * constructor or {@link #ValkeyGlideConnectionFactory(ValkeyGlideClientConfiguration)}
+ * constructor. For cluster mode, ensure the {@link ValkeyGlideClientConfiguration} is
+ * configured for cluster mode.
  *
  * @author Ilia Kolominsky
+ * @author Alexey Temnikov
  * @since 2.0
  */
 public class ValkeyGlideConnectionFactory
@@ -163,6 +165,48 @@ public class ValkeyGlideConnectionFactory
 	}
 
 	/**
+	 * Constructs a new {@link ValkeyGlideConnectionFactory} instance with the given
+	 * {@link ValkeyStaticMasterReplicaConfiguration}.
+	 * @param masterReplicaConfiguration must not be {@literal null}
+	 * @see #ValkeyGlideConnectionFactory(ValkeyStaticMasterReplicaConfiguration,
+	 * ValkeyGlideClientConfiguration)
+	 */
+	public ValkeyGlideConnectionFactory(ValkeyStaticMasterReplicaConfiguration masterReplicaConfiguration) {
+		this(masterReplicaConfiguration, new DefaultValkeyGlideClientConfiguration());
+	}
+
+	/**
+	 * Constructs a new {@link ValkeyGlideConnectionFactory} instance with the given
+	 * {@link ValkeyStaticMasterReplicaConfiguration} and
+	 * {@link ValkeyGlideClientConfiguration}.
+	 * <p>
+	 * The GLIDE client connects to every node, finds the primary by asking each node for
+	 * its role, and sends writes to it. Reads go where
+	 * {@link ValkeyGlideClientConfiguration#getReadFrom()} says, for example
+	 * {@link glide.api.models.configuration.ReadFrom#PREFER_REPLICA}; {@code PUBLISH} and
+	 * the {@code SCAN} commands always go to the primary. Only the given nodes are used.
+	 * The client does not follow a failover: after a replica is promoted, create a new
+	 * connection factory.
+	 * <p>
+	 * With a replica read strategy, GLIDE subscribes on a replica. Channel messages still
+	 * arrive, because the primary replicates {@code PUBLISH}, but a replica does not
+	 * raise {@code expired} keyspace events: keep {@code ReadFrom.PRIMARY} to listen to
+	 * them.
+	 * @param masterReplicaConfiguration must not be {@literal null}
+	 * @param valkeyGlideConfiguration must not be {@literal null}
+	 */
+	public ValkeyGlideConnectionFactory(ValkeyStaticMasterReplicaConfiguration masterReplicaConfiguration,
+			ValkeyGlideClientConfiguration valkeyGlideConfiguration) {
+
+		Assert.notNull(masterReplicaConfiguration, "ValkeyStaticMasterReplicaConfiguration must not be null!");
+		Assert.notNull(valkeyGlideConfiguration, "ValkeyGlideClientConfiguration must not be null!");
+
+		this.configuration = masterReplicaConfiguration;
+		this.valkeyGlideConfiguration = valkeyGlideConfiguration;
+		this.adapterPool = new LinkedBlockingQueue<>(valkeyGlideConfiguration.getMaxPoolSize());
+	}
+
+	/**
 	 * Constructs a new {@link ValkeyGlideConnectionFactory} instance using the given
 	 * {@link ValkeySentinelConfiguration}.
 	 * @param sentinelConfiguration must not be {@literal null}.
@@ -241,8 +285,7 @@ public class ValkeyGlideConnectionFactory
 		}
 		else {
 			for (int i = 0; i < valkeyGlideConfiguration.getMaxPoolSize(); i++) {
-				adapterPool.offer(new StandaloneGlideClientAdapter((ValkeyStandaloneConfiguration) configuration,
-						valkeyGlideConfiguration));
+				adapterPool.offer(new StandaloneGlideClientAdapter(configuration, valkeyGlideConfiguration));
 			}
 		}
 
@@ -264,8 +307,7 @@ public class ValkeyGlideConnectionFactory
 			if (ValkeyConfiguration.isClusterConfiguration(configuration)) {
 				throw new IllegalStateException("Cannot create StandaloneGlideClientAdapter in cluster mode");
 			}
-			adapter = new StandaloneGlideClientAdapter((ValkeyStandaloneConfiguration) configuration,
-					valkeyGlideConfiguration);
+			adapter = new StandaloneGlideClientAdapter(configuration, valkeyGlideConfiguration);
 		}
 		return new ValkeyGlideConnection(adapter, this);
 	}

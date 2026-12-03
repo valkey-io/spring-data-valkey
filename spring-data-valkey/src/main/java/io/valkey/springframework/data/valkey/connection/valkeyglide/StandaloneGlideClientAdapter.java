@@ -16,6 +16,9 @@
 package io.valkey.springframework.data.valkey.connection.valkeyglide;
 
 import java.time.Duration;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import glide.api.models.GlideString;
 import glide.api.models.configuration.AdvancedGlideClientConfiguration;
@@ -26,22 +29,30 @@ import glide.api.models.configuration.NodeAddress;
 import glide.api.models.configuration.ReadFrom;
 import glide.api.models.configuration.ServiceType;
 import glide.api.models.configuration.StandaloneSubscriptionConfiguration;
+import io.valkey.springframework.data.valkey.connection.ValkeyConfiguration;
 import io.valkey.springframework.data.valkey.connection.ValkeyPassword;
 import io.valkey.springframework.data.valkey.connection.ValkeyStandaloneConfiguration;
+import io.valkey.springframework.data.valkey.connection.ValkeyStaticMasterReplicaConfiguration;
 import io.valkey.springframework.data.valkey.connection.valkeyglide.ValkeyGlideClientConfiguration.AwsServiceType;
 import io.valkey.springframework.data.valkey.connection.valkeyglide.ValkeyGlideClientConfiguration.IamAuthenticationForGlide;
 import glide.api.GlideClient;
 import glide.api.models.Batch;
 import org.jspecify.annotations.Nullable;
+import org.springframework.util.Assert;
 import org.springframework.util.StringUtils;
 
 /**
  * @author Ilia Kolominsky
+ * @author Alexey Temnikov
  * @since 2.0
  */
 class StandaloneGlideClientAdapter implements UnifiedGlideClient {
 
+	private static final Set<String> PRIMARY_ONLY_COMMANDS = Set.of("SCAN", "HSCAN", "SSCAN", "ZSCAN", "PUBLISH");
+
 	private final GlideClient glideClient;
+
+	private final boolean readsFromReplicas;
 
 	private final @Nullable DelegatingPubSubListener listener;
 
@@ -49,22 +60,27 @@ class StandaloneGlideClientAdapter implements UnifiedGlideClient {
 
 	private BatchStatus batchStatus = BatchStatus.None;
 
-	StandaloneGlideClientAdapter(ValkeyStandaloneConfiguration standaloneConfig,
+	/**
+	 * @param configuration a {@link ValkeyStandaloneConfiguration} or a
+	 * {@link ValkeyStaticMasterReplicaConfiguration}
+	 * @param valkeyGlideConfiguration the GLIDE client settings
+	 */
+	StandaloneGlideClientAdapter(ValkeyConfiguration configuration,
 			ValkeyGlideClientConfiguration valkeyGlideConfiguration) {
 		// Build GlideClientConfiguration using Glide's API
 		var configBuilder = GlideClientConfiguration.builder();
 
 		// CONNECTION PROPERTIES from driver-agnostic configuration
-		configBuilder.address(
-				NodeAddress.builder().host(standaloneConfig.getHostName()).port(standaloneConfig.getPort()).build());
+		List<NodeAddress> addresses = getNodeAddresses(configuration);
+		configBuilder.addresses(addresses);
 
 		// Set credentials from driver-agnostic configuration
 		IamAuthenticationForGlide iamAuth = valkeyGlideConfiguration.getIamAuthentication();
-		ValkeyPassword password = standaloneConfig.getPassword();
+		String username = ValkeyConfiguration.getUsernameOrElse(configuration, () -> null);
+		ValkeyPassword password = ValkeyConfiguration.getPasswordOrElse(configuration, ValkeyPassword::none);
 
 		if (iamAuth != null) {
 			// IAM authentication — mutually exclusive with password
-			String username = standaloneConfig.getUsername();
 			if (!StringUtils.hasText(username)) {
 				throw new IllegalArgumentException("Username is required for IAM authentication. "
 						+ "Set spring.data.valkey.username or configure username in ValkeyStandaloneConfiguration.");
@@ -85,8 +101,6 @@ class StandaloneGlideClientAdapter implements UnifiedGlideClient {
 				.build());
 		}
 		else if (!password.equals(ValkeyPassword.none())) {
-			String username = standaloneConfig.getUsername();
-
 			if (StringUtils.hasText(username)) {
 				// Username + password authentication
 				configBuilder.credentials(glide.api.models.configuration.ServerCredentials.builder()
@@ -103,7 +117,7 @@ class StandaloneGlideClientAdapter implements UnifiedGlideClient {
 		}
 
 		// Set database from driver-agnostic configuration
-		int database = standaloneConfig.getDatabase();
+		int database = ValkeyConfiguration.getDatabaseOrElse(configuration, () -> 0);
 		if (database != 0) {
 			configBuilder.databaseId(database);
 		}
@@ -134,6 +148,7 @@ class StandaloneGlideClientAdapter implements UnifiedGlideClient {
 		if (readFrom != null) {
 			configBuilder.readFrom(readFrom);
 		}
+		this.readsFromReplicas = addresses.size() > 1 && readFrom != null && readFrom != ReadFrom.PRIMARY;
 
 		// Inflight requests limit
 		Integer inflightRequestsLimit = valkeyGlideConfiguration.getInflightRequestsLimit();
@@ -163,7 +178,8 @@ class StandaloneGlideClientAdapter implements UnifiedGlideClient {
 		subConfigBuilder.callback((msg, context) -> this.listener.onMessage(msg, context));
 		configBuilder.subscriptionConfiguration(subConfigBuilder.build());
 
-		// Report as GlideJava(SpringDataValkey), preserving the underlying driver identity.
+		// Report as GlideJava(SpringDataValkey), preserving the underlying driver
+		// identity.
 		configBuilder.clientInfoTag(CLIENT_INFO_TAG);
 
 		// Build and create client
@@ -191,7 +207,24 @@ class StandaloneGlideClientAdapter implements UnifiedGlideClient {
 			currentBatch.customCommand(args);
 			return null;
 		}
+		if (readsFromReplicas && mustReachPrimary(args)) {
+			return glideClient.exec(new Batch(false).withBinaryOutput().customCommand(args), true).get()[0];
+		}
 		return glideClient.customCommand(args).get();
+	}
+
+	/**
+	 * Whether a command must reach the primary when reads go to replicas. GLIDE sends any
+	 * read-only command to a replica, rotating between replicas: the calls of one SCAN
+	 * cursor then reach different nodes, and a PUBLISH sent to a replica reaches only
+	 * that replica's subscribers. GLIDE sends a batch of these commands to the primary,
+	 * so they are sent as a one-command batch.
+	 */
+	private static boolean mustReachPrimary(GlideString[] args) {
+		if (args.length == 0 || !args[0].canConvertToString()) {
+			return false;
+		}
+		return PRIMARY_ONLY_COMMANDS.contains(args[0].getString().toUpperCase(Locale.ROOT));
 	}
 
 	@Override
@@ -244,6 +277,27 @@ class StandaloneGlideClientAdapter implements UnifiedGlideClient {
 		if (getDelegatingListener() != null) {
 			getDelegatingListener().clearListener();
 		}
+	}
+
+	/**
+	 * Returns the addresses GLIDE connects to: the server of a
+	 * {@link ValkeyStandaloneConfiguration}, or every node of a
+	 * {@link ValkeyStaticMasterReplicaConfiguration}. With several nodes, GLIDE asks each
+	 * one for its role, sends writes to the primary and sends reads as the configured
+	 * {@link ReadFrom} says. It uses only these nodes and does not follow a failover.
+	 */
+	private static List<NodeAddress> getNodeAddresses(ValkeyConfiguration configuration) {
+		if (configuration instanceof ValkeyStaticMasterReplicaConfiguration masterReplicaConfig) {
+			List<ValkeyStandaloneConfiguration> nodes = masterReplicaConfig.getNodes();
+			Assert.state(!nodes.isEmpty(), "ValkeyStaticMasterReplicaConfiguration must contain at least one node");
+			return nodes.stream().map(StandaloneGlideClientAdapter::toNodeAddress).toList();
+		}
+		Assert.isInstanceOf(ValkeyStandaloneConfiguration.class, configuration);
+		return List.of(toNodeAddress((ValkeyStandaloneConfiguration) configuration));
+	}
+
+	private static NodeAddress toNodeAddress(ValkeyStandaloneConfiguration node) {
+		return NodeAddress.builder().host(node.getHostName()).port(node.getPort()).build();
 	}
 
 	/**

@@ -1,0 +1,278 @@
+/*
+ * Copyright 2025-present the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.valkey.springframework.data.valkey.connection.valkeyglide;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+
+import glide.api.models.configuration.ReadFrom;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+import io.valkey.springframework.data.valkey.SettingsUtils;
+import io.valkey.springframework.data.valkey.connection.ValkeyConnection;
+import io.valkey.springframework.data.valkey.connection.ValkeyStandaloneConfiguration;
+import io.valkey.springframework.data.valkey.connection.ValkeyStaticMasterReplicaConfiguration;
+import io.valkey.springframework.data.valkey.core.Cursor;
+import io.valkey.springframework.data.valkey.core.ScanOptions;
+
+/**
+ * Integration tests for {@link ValkeyGlideConnectionFactory} with a
+ * {@link ValkeyStaticMasterReplicaConfiguration}. They use the primary at
+ * {@link SettingsUtils#getPort()} and its two replicas on the next two ports, which
+ * {@code make start} sets up, and are skipped when the replicas are not connected.
+ *
+ * @author Alexey Temnikov
+ */
+class ValkeyGlideStaticMasterReplicaIntegrationTests {
+
+	private static final byte[] KEY = "glide:master-replica:key".getBytes(StandardCharsets.UTF_8);
+
+	private static final byte[] VALUE = "value".getBytes(StandardCharsets.UTF_8);
+
+	private static final String SCAN_PREFIX = "glide:master-replica:scan:";
+
+	private static final byte[] CHANNEL = "glide:master-replica:channel".getBytes(StandardCharsets.UTF_8);
+
+	private static final int PRIMARY = SettingsUtils.getPort();
+
+	private static final int REPLICA_1 = PRIMARY + 1;
+
+	private static final int REPLICA_2 = PRIMARY + 2;
+
+	private ValkeyGlideConnectionFactory factory;
+
+	@AfterEach
+	void tearDown() {
+		if (factory != null) {
+			try (ValkeyConnection connection = factory.getConnection()) {
+				connection.keyCommands().del(KEY);
+			}
+			factory.destroy();
+		}
+	}
+
+	@Test
+	void sendsWritesToThePrimaryWhereverItIsListed() {
+		factory = createFactory(ReadFrom.PRIMARY, REPLICA_1, PRIMARY, REPLICA_2);
+
+		assumeReplicasConnected();
+		try (ValkeyConnection connection = factory.getConnection()) {
+			connection.stringCommands().set(KEY, VALUE);
+
+			assertThat(connection.stringCommands().get(KEY)).isEqualTo(VALUE);
+			assertThat(role(connection)).isEqualTo("master");
+		}
+	}
+
+	@Test
+	void sendsReadsToReplicasWithPreferReplica() {
+		factory = createFactory(ReadFrom.PREFER_REPLICA, PRIMARY, REPLICA_1, REPLICA_2);
+
+		assumeReplicasConnected();
+		try (ValkeyConnection connection = factory.getConnection()) {
+			connection.stringCommands().set(KEY, VALUE);
+			waitForReplicas(connection);
+
+			for (int i = 0; i < 4; i++) {
+				assertThat(role(connection)).isEqualTo("slave");
+				assertThat(connection.stringCommands().get(KEY)).isEqualTo(VALUE);
+			}
+		}
+	}
+
+	@Test
+	void selectsTheConfiguredDatabaseOnEveryNode() {
+		ValkeyStaticMasterReplicaConfiguration configuration = masterReplica(PRIMARY, REPLICA_1, REPLICA_2);
+		configuration.setDatabase(3);
+		factory = new ValkeyGlideConnectionFactory(configuration, clientConfiguration(ReadFrom.PREFER_REPLICA));
+
+		assumeReplicasConnected();
+		try (ValkeyConnection connection = factory.getConnection()) {
+			connection.stringCommands().set(KEY, VALUE);
+			waitForReplicas(connection);
+
+			assertThat(role(connection)).isEqualTo("slave");
+			assertThat(connection.stringCommands().get(KEY)).isEqualTo(VALUE);
+		}
+
+		ValkeyGlideConnectionFactory databaseZero = createFactory(ReadFrom.PRIMARY, PRIMARY);
+		try (ValkeyConnection connection = databaseZero.getConnection()) {
+			assertThat(connection.stringCommands().get(KEY)).isNull();
+		}
+		finally {
+			databaseZero.destroy();
+		}
+	}
+
+	@Test
+	void writesToTheConfiguredDatabase() {
+		ValkeyStaticMasterReplicaConfiguration configuration = masterReplica(PRIMARY, REPLICA_1, REPLICA_2);
+		configuration.setDatabase(1);
+		factory = new ValkeyGlideConnectionFactory(configuration, clientConfiguration(ReadFrom.PRIMARY));
+
+		assumeReplicasConnected();
+		try (ValkeyConnection connection = factory.getConnection()) {
+			connection.stringCommands().set(KEY, VALUE);
+		}
+
+		assertThat(getFromPrimary(1)).isEqualTo(VALUE);
+		assertThat(getFromPrimary(0)).isNull();
+	}
+
+	@Test
+	void runsTransactionsOnThePrimaryWithPreferReplica() {
+		factory = createFactory(ReadFrom.PREFER_REPLICA, PRIMARY, REPLICA_1, REPLICA_2);
+
+		assumeReplicasConnected();
+		try (ValkeyConnection connection = factory.getConnection()) {
+			connection.multi();
+			connection.stringCommands().set(KEY, VALUE);
+			connection.stringCommands().get(KEY);
+			List<Object> results = connection.exec();
+
+			assertThat(results).hasSize(2);
+			assertThat(results.get(1)).isEqualTo(VALUE);
+		}
+	}
+
+	@Test
+	void scansAllKeysOnceWithPreferReplica() {
+		factory = createFactory(ReadFrom.PREFER_REPLICA, PRIMARY, REPLICA_1, REPLICA_2);
+
+		assumeReplicasConnected();
+		try (ValkeyConnection connection = factory.getConnection()) {
+			for (int i = 0; i < 500; i++) {
+				connection.stringCommands().set(scanKey(i), VALUE);
+			}
+			waitForReplicas(connection);
+
+			List<String> keys = new ArrayList<>();
+			try (Cursor<byte[]> cursor = connection.keyCommands()
+				.scan(ScanOptions.scanOptions().match(SCAN_PREFIX + "*").count(20).build())) {
+				cursor.forEachRemaining((key) -> keys.add(new String(key, StandardCharsets.UTF_8)));
+			}
+
+			assertThat(keys).hasSize(500).doesNotHaveDuplicates();
+		}
+		finally {
+			try (ValkeyConnection connection = factory.getConnection()) {
+				for (int i = 0; i < 500; i++) {
+					connection.keyCommands().del(scanKey(i));
+				}
+			}
+		}
+	}
+
+	@Test
+	void publishesToSubscribersOnThePrimaryWithPreferReplica() throws InterruptedException {
+		factory = createFactory(ReadFrom.PREFER_REPLICA, PRIMARY, REPLICA_1, REPLICA_2);
+		ValkeyGlideConnectionFactory subscriberFactory = createFactory(ReadFrom.PRIMARY, PRIMARY);
+		BlockingQueue<String> messages = new LinkedBlockingQueue<>();
+
+		assumeReplicasConnected();
+		try (ValkeyConnection subscriber = subscriberFactory.getConnection();
+				ValkeyConnection publisher = factory.getConnection()) {
+			subscriber.subscribe(
+					(message, pattern) -> messages.add(new String(message.getBody(), StandardCharsets.UTF_8)), CHANNEL);
+
+			for (int i = 0; i < 4; i++) {
+				publisher.publish(CHANNEL, ("message-" + i).getBytes(StandardCharsets.UTF_8));
+			}
+
+			for (int i = 0; i < 4; i++) {
+				assertThat(messages.poll(5, TimeUnit.SECONDS)).isEqualTo("message-" + i);
+			}
+			subscriber.getSubscription().unsubscribe();
+		}
+		finally {
+			subscriberFactory.destroy();
+		}
+	}
+
+	@Test
+	void rejectsAConfigurationWithoutNodes() {
+		ValkeyGlideConnectionFactory empty = new ValkeyGlideConnectionFactory(
+				new ValkeyStaticMasterReplicaConfiguration(), clientConfiguration(ReadFrom.PRIMARY));
+
+		assertThatIllegalStateException().isThrownBy(empty::afterPropertiesSet)
+			.withMessage("ValkeyStaticMasterReplicaConfiguration must contain at least one node");
+	}
+
+	private static ValkeyGlideConnectionFactory createFactory(ReadFrom readFrom, int... ports) {
+		return new ValkeyGlideConnectionFactory(masterReplica(ports), clientConfiguration(readFrom));
+	}
+
+	private static ValkeyStaticMasterReplicaConfiguration masterReplica(int... ports) {
+		ValkeyStaticMasterReplicaConfiguration configuration = new ValkeyStaticMasterReplicaConfiguration();
+		for (int port : ports) {
+			configuration.addNode(SettingsUtils.getHost(), port);
+		}
+		return configuration;
+	}
+
+	private static ValkeyGlideClientConfiguration clientConfiguration(ReadFrom readFrom) {
+		return ValkeyGlideClientConfiguration.builder().readFrom(readFrom).maxPoolSize(1).build();
+	}
+
+	private static void assumeReplicasConnected() {
+		ValkeyGlideConnectionFactory primary = createFactory(ReadFrom.PRIMARY, PRIMARY);
+		try (ValkeyConnection connection = primary.getConnection()) {
+			String replicas = connection.serverCommands().info("replication").getProperty("connected_slaves", "0");
+			assumeTrue(Integer.parseInt(replicas) >= 2,
+					"Two replicas must be connected to %s:%d".formatted(SettingsUtils.getHost(), PRIMARY));
+		}
+		finally {
+			primary.destroy();
+		}
+	}
+
+	private static byte[] getFromPrimary(int database) {
+		ValkeyStandaloneConfiguration standalone = new ValkeyStandaloneConfiguration(SettingsUtils.getHost(), PRIMARY);
+		standalone.setDatabase(database);
+		ValkeyGlideConnectionFactory standaloneFactory = new ValkeyGlideConnectionFactory(standalone,
+				ValkeyGlideClientConfiguration.builder().maxPoolSize(1).build());
+		try (ValkeyConnection connection = standaloneFactory.getConnection()) {
+			return connection.stringCommands().get(KEY);
+		}
+		finally {
+			standaloneFactory.destroy();
+		}
+	}
+
+	private static byte[] scanKey(int i) {
+		return (SCAN_PREFIX + i).getBytes(StandardCharsets.UTF_8);
+	}
+
+	private static String role(ValkeyConnection connection) {
+		return connection.serverCommands().info("replication").getProperty("role");
+	}
+
+	private static void waitForReplicas(ValkeyConnection connection) {
+		Object acknowledged = connection.execute("WAIT", "2".getBytes(StandardCharsets.UTF_8),
+				"5000".getBytes(StandardCharsets.UTF_8));
+		assertThat(acknowledged).isEqualTo(2L);
+	}
+
+}

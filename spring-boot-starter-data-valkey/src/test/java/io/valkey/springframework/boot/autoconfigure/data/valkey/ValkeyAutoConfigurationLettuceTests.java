@@ -90,6 +90,7 @@ import static org.mockito.Mockito.mock;
  * @author Moritz Halbritter
  * @author Andy Wilkinson
  * @author Phillip Webb
+ * @author Alexey Temnikov
  */
 class ValkeyAutoConfigurationLettuceTests {
 
@@ -526,6 +527,19 @@ class ValkeyAutoConfigurationLettuceTests {
 								.map((config) -> new ValkeyNode(config.getHostName(), config.getPort())))
 								.containsExactly(new ValkeyNode("127.0.0.1", 28319), new ValkeyNode("127.0.0.1", 28320),
 										new ValkeyNode("[::1]", 28321)));
+			});
+	}
+
+	@Test
+	void testValkeyConfigurationWithMasterReplicaAndDatabase() {
+		this.contextRunner
+			.withPropertyValues("spring.data.valkey.database=3",
+					"spring.data.valkey.masterreplica.nodes=127.0.0.1:28319,127.0.0.1:28320")
+			.run((context) -> {
+				LettuceConnectionFactory connectionFactory = context.getBean(LettuceConnectionFactory.class);
+				assertThat(connectionFactory.getDatabase()).isEqualTo(3);
+				assertThat(connectionFactory).extracting("configuration")
+					.isInstanceOf(ValkeyStaticMasterReplicaConfiguration.class);
 			});
 	}
 
