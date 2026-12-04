@@ -31,6 +31,10 @@ import java.util.concurrent.TimeUnit;
 
 import glide.api.models.configuration.ReadFrom;
 import glide.api.models.exceptions.ClosingException;
+import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisURI;
+import io.lettuce.core.api.StatefulRedisConnection;
+import io.lettuce.core.codec.ByteArrayCodec;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -191,10 +195,12 @@ class ValkeyGlideStaticMasterReplicaIntegrationTests {
 		}
 	}
 
-	@Test
-	void publishesToSubscribersOnThePrimaryWithPreferReplica() throws InterruptedException {
+	@ParameterizedTest
+	@EnumSource(value = ReadFrom.class, names = { "PRIMARY", "PREFER_REPLICA" })
+	void publishesToSubscribersWithPreferReplica(ReadFrom subscriberReadFrom) throws InterruptedException {
 		factory = createFactory(ReadFrom.PREFER_REPLICA, PRIMARY, REPLICA_1, REPLICA_2);
-		ValkeyGlideConnectionFactory subscriberFactory = createFactory(ReadFrom.PRIMARY, PRIMARY);
+		ValkeyGlideConnectionFactory subscriberFactory = createFactory(subscriberReadFrom, PRIMARY, REPLICA_1,
+				REPLICA_2);
 		BlockingQueue<String> messages = new LinkedBlockingQueue<>();
 
 		assumeReplicasConnected();
@@ -202,6 +208,8 @@ class ValkeyGlideStaticMasterReplicaIntegrationTests {
 				ValkeyConnection publisher = factory.getConnection()) {
 			subscriber.subscribe(
 					(message, pattern) -> messages.add(new String(message.getBody(), StandardCharsets.UTF_8)), CHANNEL);
+			awaitSubscriberOn(
+					subscriberReadFrom == ReadFrom.PRIMARY ? List.of(PRIMARY) : List.of(REPLICA_1, REPLICA_2));
 
 			for (int i = 0; i < 4; i++) {
 				publisher.publish(CHANNEL, ("message-" + i).getBytes(StandardCharsets.UTF_8));
@@ -337,6 +345,42 @@ class ValkeyGlideStaticMasterReplicaIntegrationTests {
 		finally {
 			standaloneFactory.destroy();
 		}
+	}
+
+	/**
+	 * Waits until the subscriber's connection is subscribed to {@link #CHANNEL} on one of
+	 * the given nodes, and checks that no other node has a subscriber. A GLIDE client
+	 * does not connect to a single replica, so the nodes are asked through Lettuce.
+	 */
+	private static void awaitSubscriberOn(List<Integer> ports) throws InterruptedException {
+		RedisClient client = RedisClient.create();
+		List<StatefulRedisConnection<byte[], byte[]>> expected = new ArrayList<>();
+		List<StatefulRedisConnection<byte[], byte[]>> others = new ArrayList<>();
+		try {
+			for (int port : List.of(PRIMARY, REPLICA_1, REPLICA_2)) {
+				(ports.contains(port) ? expected : others)
+					.add(client.connect(ByteArrayCodec.INSTANCE, RedisURI.create(SettingsUtils.getHost(), port)));
+			}
+
+			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+			while (subscribers(expected) < 1 && System.nanoTime() < deadline) {
+				Thread.sleep(50);
+			}
+			assertThat(subscribers(expected)).isEqualTo(1);
+			assertThat(subscribers(others)).isZero();
+		}
+		finally {
+			expected.forEach(StatefulRedisConnection::close);
+			others.forEach(StatefulRedisConnection::close);
+			client.shutdown();
+		}
+	}
+
+	private static long subscribers(List<StatefulRedisConnection<byte[], byte[]>> connections) {
+		return connections.stream()
+			.flatMap((connection) -> connection.sync().pubsubNumsub(CHANNEL).values().stream())
+			.mapToLong(Long::longValue)
+			.sum();
 	}
 
 	private static byte[] scanKey(int i) {
