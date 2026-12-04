@@ -46,12 +46,14 @@ import io.valkey.springframework.data.valkey.connection.ValkeyStandaloneConfigur
 import io.valkey.springframework.data.valkey.connection.ValkeyStaticMasterReplicaConfiguration;
 import io.valkey.springframework.data.valkey.core.Cursor;
 import io.valkey.springframework.data.valkey.core.ScanOptions;
+import io.valkey.springframework.data.valkey.test.condition.EnabledOnValkeyAvailable;
 
 /**
  * Integration tests for {@link ValkeyGlideConnectionFactory} with a
  * {@link ValkeyStaticMasterReplicaConfiguration}. They use the primary at
  * {@link SettingsUtils#getPort()} and its two replicas on the next two ports, which
- * {@code make start} sets up, and are skipped when the replicas are not connected.
+ * {@code make start} sets up, and are skipped when the replicas are not connected. The
+ * authentication tests use the password-protected node on port 6382.
  *
  * @author Alexey Temnikov
  */
@@ -70,6 +72,8 @@ class ValkeyGlideStaticMasterReplicaIntegrationTests {
 	private static final int REPLICA_1 = PRIMARY + 1;
 
 	private static final int REPLICA_2 = PRIMARY + 2;
+
+	private static final int AUTHENTICATED_PORT = 6382;
 
 	private ValkeyGlideConnectionFactory factory;
 
@@ -284,6 +288,25 @@ class ValkeyGlideStaticMasterReplicaIntegrationTests {
 	}
 
 	@Test
+	@EnabledOnValkeyAvailable(AUTHENTICATED_PORT)
+	void connectsWithPasswordAuthentication() {
+		ValkeyStaticMasterReplicaConfiguration configuration = masterReplica(AUTHENTICATED_PORT);
+		configuration.setPassword("foobared");
+
+		assertConnectsAs(configuration, "default");
+	}
+
+	@Test
+	@EnabledOnValkeyAvailable(AUTHENTICATED_PORT)
+	void connectsWithAclAuthentication() {
+		ValkeyStaticMasterReplicaConfiguration configuration = masterReplica(AUTHENTICATED_PORT);
+		configuration.setUsername("spring");
+		configuration.setPassword("data");
+
+		assertConnectsAs(configuration, "spring");
+	}
+
+	@Test
 	void rejectsAConfigurationWithoutNodes() {
 		ValkeyGlideConnectionFactory empty = new ValkeyGlideConnectionFactory(
 				new ValkeyStaticMasterReplicaConfiguration(), clientConfiguration(ReadFrom.PRIMARY));
@@ -319,6 +342,20 @@ class ValkeyGlideStaticMasterReplicaIntegrationTests {
 	private static int unusedPort() throws IOException {
 		try (ServerSocket socket = new ServerSocket(0)) {
 			return socket.getLocalPort();
+		}
+	}
+
+	private static void assertConnectsAs(ValkeyStaticMasterReplicaConfiguration configuration, String user) {
+		ValkeyGlideConnectionFactory authenticated = new ValkeyGlideConnectionFactory(configuration,
+				clientConfiguration(ReadFrom.PRIMARY));
+		try (ValkeyConnection connection = authenticated.getConnection()) {
+			assertThat(connection.ping()).isEqualTo("PONG");
+			assertThat((byte[]) connection.execute("ACL", "WHOAMI".getBytes(StandardCharsets.UTF_8)))
+				.asString(StandardCharsets.UTF_8)
+				.isEqualTo(user);
+		}
+		finally {
+			authenticated.destroy();
 		}
 	}
 
