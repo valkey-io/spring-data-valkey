@@ -35,6 +35,7 @@ import org.springframework.util.StringUtils;
  * @author Scott Frederick
  * @author Yanming Zhou
  * @author Phillip Webb
+ * @author Alexey Temnikov
  */
 class PropertiesValkeyConnectionDetails implements ValkeyConnectionDetails {
 
@@ -95,7 +96,12 @@ class PropertiesValkeyConnectionDetails implements ValkeyConnectionDetails {
 	@Override
 	public @Nullable MasterReplica getMasterReplica() {
 		ValkeyProperties.Masterreplica masterreplica = this.properties.getMasterreplica();
-		return (masterreplica != null) ? new PropertiesMasterReplica(masterreplica) : null;
+		return (masterreplica != null) ? new PropertiesMasterReplica(getDatabase(), masterreplica) : null;
+	}
+
+	private int getDatabase() {
+		ValkeyUrl valkeyUrl = getValkeyUrl();
+		return (valkeyUrl != null) ? valkeyUrl.database() : this.properties.getDatabase();
 	}
 
 	private @Nullable ValkeyUrl getValkeyUrl() {
@@ -139,10 +145,18 @@ class PropertiesValkeyConnectionDetails implements ValkeyConnectionDetails {
 	 */
 	private static class PropertiesMasterReplica implements MasterReplica {
 
+		private final int database;
+
 		private final List<Node> nodes;
 
-		PropertiesMasterReplica(ValkeyProperties.Masterreplica properties) {
+		PropertiesMasterReplica(int database, ValkeyProperties.Masterreplica properties) {
+			this.database = database;
 			this.nodes = asNodes(properties.getNodes());
+		}
+
+		@Override
+		public int getDatabase() {
+			return this.database;
 		}
 
 		@Override

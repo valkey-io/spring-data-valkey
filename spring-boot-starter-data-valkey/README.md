@@ -175,6 +175,15 @@ spring.data.valkey.valkeyglide.cluster.refresh.period=30s
 spring.data.valkey.valkeyglide.cluster.refresh.dynamic-refresh-sources=true
 ```
 
+### Master/Replica Configuration
+
+```properties
+# Static master/replica: list every node (Valkey GLIDE and Lettuce)
+spring.data.valkey.masterreplica.nodes=primary:6379,replica-1:6379,replica-2:6379
+# With Valkey GLIDE, send reads to replicas
+spring.data.valkey.valkeyglide.read-from=PREFER_REPLICA
+```
+
 ### Sentinel Configuration
 
 ```properties

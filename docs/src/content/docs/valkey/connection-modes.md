@@ -67,8 +67,32 @@ class WriteToMasterReadFromReplicaConfiguration {
 ```
 
 :::tip
-For Lettuce environments reporting non-public addresses through the `INFO` command (for example, when using AWS), use `io.valkey.springframework.data.valkey.connection.ValkeyStaticMasterReplicaConfiguration` instead of `io.valkey.springframework.data.valkey.connection.ValkeyStandaloneConfiguration`. This configuration is supported by the Lettuce driver only. Please note that `ValkeyStaticMasterReplicaConfiguration` does not support Pub/Sub because of missing Pub/Sub message propagation across individual servers.
+For environments reporting non-public addresses through the `INFO` command (for example, when using AWS), use `io.valkey.springframework.data.valkey.connection.ValkeyStaticMasterReplicaConfiguration` instead of `io.valkey.springframework.data.valkey.connection.ValkeyStandaloneConfiguration`. This configuration is supported by the Valkey GLIDE and Lettuce drivers. With Lettuce, `ValkeyStaticMasterReplicaConfiguration` does not support Pub/Sub because of missing Pub/Sub message propagation across individual servers.
 :::
+
+With Valkey GLIDE, list every node of the setup. The client asks each node for its role, sends writes to the primary and sends reads as `readFrom` says:
+
+```java
+@Bean
+public ValkeyGlideConnectionFactory valkeyConnectionFactory() {
+
+  ValkeyStaticMasterReplicaConfiguration serverConfig = new ValkeyStaticMasterReplicaConfiguration("primary", 6379)
+    .node("replica-1", 6379)
+    .node("replica-2", 6379);
+
+  ValkeyGlideClientConfiguration clientConfig = ValkeyGlideClientConfiguration.builder()
+    .readFrom(glide.api.models.configuration.ReadFrom.PREFER_REPLICA)
+    .build();
+
+  return new ValkeyGlideConnectionFactory(serverConfig, clientConfig);
+}
+```
+
+With Spring Boot, set `spring.data.valkey.masterreplica.nodes` and `spring.data.valkey.valkeyglide.read-from`.
+
+The GLIDE client uses only the listed nodes. It finds the primary once, when it connects, and does not follow a failover: after a replica is promoted, create a new connection factory, or use a cluster or an endpoint whose DNS name follows the primary. `PUBLISH` and the `SCAN` commands always go to the primary. With a replica read strategy, GLIDE subscribes on a replica: channel messages still arrive, because the primary replicates `PUBLISH` to its replicas, but keyspace notifications can be missed, because a replica does not raise `expired` events. Keep the default `ReadFrom.PRIMARY` for a connection factory that listens to keyspace events.
+
+GLIDE needs the primary to be reachable when the client is created. If the primary is down, or only replicas are listed, creating the client fails with `Failed creating GlideClient`. A listed replica that is down is skipped. Lettuce starts with only replicas reachable and fails writes with `Master is currently unknown`.
 
 ## Valkey Sentinel
 

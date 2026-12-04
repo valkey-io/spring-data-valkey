@@ -36,6 +36,7 @@ import static org.mockito.Mockito.mock;
  *
  * @author Scott Frederick
  * @author Moritz Halbritter
+ * @author Alexey Temnikov
  */
 class PropertiesValkeyConnectionDetailsTests {
 
@@ -162,6 +163,42 @@ class PropertiesValkeyConnectionDetailsTests {
 		assertThat(actualMasterReplica).isNotNull();
 		assertThat(actualMasterReplica.getNodes()).containsExactly(new Node("localhost", 1111),
 				new Node("127.0.0.1", 2222), new Node("[::1]", 3333));
+		assertThat(actualMasterReplica.getDatabase()).isZero();
+	}
+
+	@Test
+	void masterReplicaHasDatabaseSet() {
+		ValkeyProperties.Masterreplica masterReplica = new ValkeyProperties.Masterreplica();
+		masterReplica.setNodes(List.of("localhost:1111", "127.0.0.1:2222"));
+		this.properties.setMasterreplica(masterReplica);
+		this.properties.setDatabase(5);
+		MasterReplica actualMasterReplica = this.connectionDetails.getMasterReplica();
+		assertThat(actualMasterReplica).isNotNull();
+		assertThat(actualMasterReplica.getDatabase()).isEqualTo(5);
+	}
+
+	@Test
+	void masterReplicaDoesNotRequireStandaloneHost() {
+		ValkeyProperties.Masterreplica masterReplica = new ValkeyProperties.Masterreplica();
+		masterReplica.setNodes(List.of("localhost:1111", "127.0.0.1:2222"));
+		this.properties.setMasterreplica(masterReplica);
+		this.properties.setHost("");
+		this.properties.setDatabase(5);
+		MasterReplica actualMasterReplica = this.connectionDetails.getMasterReplica();
+		assertThat(actualMasterReplica).isNotNull();
+		assertThat(actualMasterReplica.getDatabase()).isEqualTo(5);
+	}
+
+	@Test
+	void masterReplicaTakesDatabaseFromUrl() {
+		ValkeyProperties.Masterreplica masterReplica = new ValkeyProperties.Masterreplica();
+		masterReplica.setNodes(List.of("localhost:1111", "127.0.0.1:2222"));
+		this.properties.setMasterreplica(masterReplica);
+		this.properties.setUrl("valkey://example.com:6379/7");
+		this.properties.setDatabase(5);
+		MasterReplica actualMasterReplica = this.connectionDetails.getMasterReplica();
+		assertThat(actualMasterReplica).isNotNull();
+		assertThat(actualMasterReplica.getDatabase()).isEqualTo(7);
 	}
 
 	@Test

@@ -4,6 +4,9 @@ import static org.assertj.core.api.Assertions.*;
 
 import org.junit.jupiter.api.Test;
 
+import io.valkey.springframework.data.valkey.connection.ValkeyConfiguration;
+import io.valkey.springframework.data.valkey.connection.ValkeyStandaloneConfiguration;
+import io.valkey.springframework.data.valkey.connection.ValkeyStaticMasterReplicaConfiguration;
 import io.valkey.springframework.data.valkey.connection.valkeyglide.ValkeyGlideClientConfiguration.AwsServiceType;
 import io.valkey.springframework.data.valkey.connection.valkeyglide.ValkeyGlideClientConfiguration.IamAuthenticationForGlide;
 
@@ -133,6 +136,30 @@ class ValkeyGlideIamAuthenticationConfigurationTests {
 
 		assertThat(AwsServiceType.valueOf("ELASTICACHE")).isEqualTo(AwsServiceType.ELASTICACHE);
 		assertThat(AwsServiceType.valueOf("MEMORYDB")).isEqualTo(AwsServiceType.MEMORYDB);
+	}
+
+	@Test
+	void standaloneAdapterShouldRequireUsernameForIamAuthentication() {
+
+		assertMissingUsernameIsRejected(new ValkeyStandaloneConfiguration("localhost", 6379));
+	}
+
+	@Test
+	void staticMasterReplicaAdapterShouldRequireUsernameForIamAuthentication() {
+
+		assertMissingUsernameIsRejected(new ValkeyStaticMasterReplicaConfiguration("localhost", 6379));
+	}
+
+	private static void assertMissingUsernameIsRejected(ValkeyConfiguration configuration) {
+
+		ValkeyGlideClientConfiguration config = ValkeyGlideClientConfiguration.builder()
+			.useIamAuthentication(
+					new IamAuthenticationForGlide("my-cluster", AwsServiceType.ELASTICACHE, "us-east-1", null))
+			.build();
+
+		assertThatIllegalArgumentException().isThrownBy(() -> new StandaloneGlideClientAdapter(configuration, config))
+			.withMessage("Username is required for IAM authentication. Set spring.data.valkey.username or configure "
+					+ "username in ValkeyStandaloneConfiguration or ValkeyStaticMasterReplicaConfiguration.");
 	}
 
 }
