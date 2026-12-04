@@ -92,6 +92,8 @@ With Spring Boot, set `spring.data.valkey.masterreplica.nodes` and `spring.data.
 
 The GLIDE client uses only the listed nodes. It finds the primary once, when it connects, and does not follow a failover: after a replica is promoted, create a new connection factory, or use a cluster or an endpoint whose DNS name follows the primary. `PUBLISH` and the `SCAN` commands always go to the primary. With a replica read strategy, GLIDE subscribes on a replica: channel messages still arrive, because the primary replicates `PUBLISH` to its replicas, but keyspace notifications can be missed, because a replica does not raise `expired` events. Keep the default `ReadFrom.PRIMARY` for a connection factory that listens to keyspace events.
 
+GLIDE needs the primary to be reachable when the client is created. If the primary is down, or only replicas are listed, creating the client fails with `Failed creating GlideClient`. A listed replica that is down is skipped. Lettuce starts with only replicas reachable and fails writes with `Master is currently unknown`.
+
 ## Valkey Sentinel
 
 For dealing with high-availability Valkey, Spring Data Valkey has support for [Valkey Sentinel](https://valkey.io/topics/sentinel), using `io.valkey.springframework.data.valkey.connection.ValkeySentinelConfiguration`, as shown in the following example:

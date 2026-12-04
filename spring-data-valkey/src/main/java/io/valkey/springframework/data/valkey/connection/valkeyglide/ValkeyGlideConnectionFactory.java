@@ -185,8 +185,10 @@ public class ValkeyGlideConnectionFactory
 	 * {@link ValkeyGlideClientConfiguration#getReadFrom()} says, for example
 	 * {@link glide.api.models.configuration.ReadFrom#PREFER_REPLICA}; {@code PUBLISH} and
 	 * the {@code SCAN} commands always go to the primary. Only the given nodes are used.
-	 * The client does not follow a failover: after a replica is promoted, create a new
-	 * connection factory.
+	 * The primary must be reachable when the client is created: with an unreachable
+	 * primary, or with only replicas, creating the client fails. A listed replica that
+	 * cannot be reached is skipped. The client does not follow a failover: after a
+	 * replica is promoted, create a new connection factory.
 	 * <p>
 	 * With a replica read strategy, GLIDE subscribes on a replica. Channel messages still
 	 * arrive, because the primary replicates {@code PUBLISH}, but a replica does not
