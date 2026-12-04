@@ -19,7 +19,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.io.IOException;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
@@ -27,8 +30,11 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 import glide.api.models.configuration.ReadFrom;
+import glide.api.models.exceptions.ClosingException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import io.valkey.springframework.data.valkey.SettingsUtils;
 import io.valkey.springframework.data.valkey.connection.ValkeyConnection;
@@ -211,6 +217,64 @@ class ValkeyGlideStaticMasterReplicaIntegrationTests {
 		}
 	}
 
+	@ParameterizedTest
+	@EnumSource(value = ReadFrom.class, names = { "PRIMARY", "PREFER_REPLICA" })
+	void failsToStartWhenThePrimaryIsUnreachable(ReadFrom readFrom) throws IOException {
+		int unreachable = unusedPort();
+		assumeReplicasConnected();
+		ValkeyGlideConnectionFactory unreachablePrimary = new ValkeyGlideConnectionFactory(
+				masterReplica(unreachable, REPLICA_1, REPLICA_2), shortConnectionTimeout(readFrom));
+
+		try {
+			assertThatIllegalStateException().isThrownBy(unreachablePrimary::afterPropertiesSet)
+				.withMessage("Failed creating GlideClient")
+				.havingRootCause()
+				.isInstanceOf(ClosingException.class)
+				.withMessageContaining("%s:%d".formatted(SettingsUtils.getHost(), unreachable));
+			assertThatIllegalStateException().isThrownBy(unreachablePrimary::getConnection)
+				.withMessage("Failed creating GlideClient");
+		}
+		finally {
+			unreachablePrimary.destroy();
+		}
+	}
+
+	@ParameterizedTest
+	@EnumSource(value = ReadFrom.class, names = { "PRIMARY", "PREFER_REPLICA" })
+	void failsToStartWithOnlyReplicas(ReadFrom readFrom) {
+		assumeReplicasConnected();
+		ValkeyGlideConnectionFactory replicasOnly = createFactory(readFrom, REPLICA_1, REPLICA_2);
+
+		try {
+			assertThatIllegalStateException().isThrownBy(replicasOnly::afterPropertiesSet)
+				.withMessage("Failed creating GlideClient")
+				.havingRootCause()
+				.isInstanceOf(ClosingException.class)
+				.withMessageContaining("No primary node found");
+			assertThatIllegalStateException().isThrownBy(replicasOnly::getConnection)
+				.withMessage("Failed creating GlideClient");
+		}
+		finally {
+			replicasOnly.destroy();
+		}
+	}
+
+	@Test
+	void startsWhenAReplicaIsUnreachable() throws IOException {
+		int unreachable = unusedPort();
+		assumeReplicasConnected();
+		factory = new ValkeyGlideConnectionFactory(masterReplica(PRIMARY, REPLICA_1, unreachable),
+				shortConnectionTimeout(ReadFrom.PREFER_REPLICA));
+
+		try (ValkeyConnection connection = factory.getConnection()) {
+			connection.stringCommands().set(KEY, VALUE);
+			waitForReplicas(connection);
+
+			assertThat(role(connection)).isEqualTo("slave");
+			assertThat(connection.stringCommands().get(KEY)).isEqualTo(VALUE);
+		}
+	}
+
 	@Test
 	void rejectsAConfigurationWithoutNodes() {
 		ValkeyGlideConnectionFactory empty = new ValkeyGlideConnectionFactory(
@@ -234,6 +298,20 @@ class ValkeyGlideStaticMasterReplicaIntegrationTests {
 
 	private static ValkeyGlideClientConfiguration clientConfiguration(ReadFrom readFrom) {
 		return ValkeyGlideClientConfiguration.builder().readFrom(readFrom).maxPoolSize(1).build();
+	}
+
+	private static ValkeyGlideClientConfiguration shortConnectionTimeout(ReadFrom readFrom) {
+		return ValkeyGlideClientConfiguration.builder()
+			.readFrom(readFrom)
+			.connectionTimeout(Duration.ofMillis(500))
+			.maxPoolSize(1)
+			.build();
+	}
+
+	private static int unusedPort() throws IOException {
+		try (ServerSocket socket = new ServerSocket(0)) {
+			return socket.getLocalPort();
+		}
 	}
 
 	private static void assumeReplicasConnected() {
