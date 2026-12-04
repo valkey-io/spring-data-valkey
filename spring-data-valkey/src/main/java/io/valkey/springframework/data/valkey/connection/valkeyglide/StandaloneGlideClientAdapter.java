@@ -83,7 +83,8 @@ class StandaloneGlideClientAdapter implements UnifiedGlideClient {
 			// IAM authentication — mutually exclusive with password
 			if (!StringUtils.hasText(username)) {
 				throw new IllegalArgumentException("Username is required for IAM authentication. "
-						+ "Set spring.data.valkey.username or configure username in ValkeyStandaloneConfiguration.");
+						+ "Set spring.data.valkey.username or configure username in ValkeyStandaloneConfiguration "
+						+ "or ValkeyStaticMasterReplicaConfiguration.");
 			}
 
 			IamAuthConfig.IamAuthConfigBuilder iamConfigBuilder = IamAuthConfig.builder()
